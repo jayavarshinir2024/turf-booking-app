@@ -1,0 +1,303 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, user-scalable=no">
+    <title>AR Gesture Shooter</title>
+    <style>
+        body { margin: 0; overflow: hidden; background-color: #000; font-family: 'Courier New', Courier, monospace; }
+        
+        /* 1. LAYER SETUP: Video (Bottom) -> Canvas (Middle) -> UI (Top) */
+        #game-container { position: relative; width: 100vw; height: 100vh; }
+        
+        video { 
+            position: absolute; top: 0; left: 0; width: 100%; height: 100%; 
+            object-fit: cover; transform: scaleX(-1); 
+            z-index: 0; /* Layer 0 */
+        }
+        
+        canvas { 
+            position: absolute; top: 0; left: 0; width: 100%; height: 100%; 
+            z-index: 1; /* Layer 1 */
+            pointer-events: none; 
+        }
+        
+        #ui-layer { 
+            position: absolute; top: 0; left: 0; width: 100%; height: 100%; 
+            z-index: 2; /* Layer 2 */
+            pointer-events: none; 
+        }
+
+        #score-board { 
+            position: absolute; top: 20px; left: 20px; 
+            color: #0ff; font-size: 24px; font-weight: bold; 
+            text-shadow: 0 0 5px #0ff; letter-spacing: 2px;
+        }
+        
+        /* Loader */
+        #loader { 
+            position: absolute; top: 0; left: 0; width: 100%; height: 100%; 
+            background: rgba(0,0,0,0.95); z-index: 10; display: flex; 
+            flex-direction: column; justify-content: center; align-items: center; color: white;
+            transition: opacity 0.5s ease;
+        }
+        .spinner {
+            width: 50px; height: 50px; border: 5px solid #333; 
+            border-top: 5px solid #0f0; border-radius: 50%;
+            animation: spin 1s linear infinite; margin-bottom: 20px;
+        }
+        @keyframes spin { 0% { transform: rotate(0deg); } 100% { transform: rotate(360deg); } }
+    </style>
+</head>
+<body>
+
+<div id="loader">
+    <div class="spinner"></div>
+    <h2 id="status-text">Initializing AI Model...</h2>
+    <p style="opacity: 0.7; font-size: 12px;">Please grant camera permissions</p>
+</div>
+
+<div id="game-container">
+    <video id="input-video" playsinline muted></video>
+    <canvas id="output-canvas"></canvas>
+    <div id="ui-layer">
+        <div id="score-board">SCORE: 0000</div>
+    </div>
+</div>
+
+<script src="https://cdnjs.cloudflare.com/ajax/libs/three.js/r128/three.min.js"></script>
+<script src="https://unpkg.com/@mediapipe/hands@0.4.1646424915/hands.js" crossorigin="anonymous"></script>
+<script src="https://unpkg.com/@mediapipe/camera_utils/camera_utils.js" crossorigin="anonymous"></script>
+
+<script>
+    const CONFIG = {
+        MAX_ENEMIES: 4,
+        DISC_SPEED: 0.005,
+        MAGNET_RADIUS: 0.15,
+        TRIGGER_DIST: 0.06,
+        DETECTION_SKIP: 3
+    };
+
+    const state = { score: 0, enemies: [], lastShotTime: 0, frameCount: 0, handData: null, isLoaded: false };
+
+    // --- GRAPHICS SETUP ---
+    const canvas = document.getElementById('output-canvas');
+    const scene = new THREE.Scene();
+    
+    // Camera setup: Top=0, Bottom=1 to match screen coordinates
+    const camera = new THREE.OrthographicCamera(0, 1, 0, 1, 0.1, 100);
+    camera.position.z = 1;
+
+    const renderer = new THREE.WebGLRenderer({ canvas: canvas, alpha: true, antialias: true });
+    renderer.setSize(window.innerWidth, window.innerHeight);
+    renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
+
+    // --- FIXED MATERIALS (DoubleSide added) ---
+    
+    // Crosshair
+    const crosshair = new THREE.Mesh(
+        new THREE.RingGeometry(0.02, 0.025, 32), // Made slightly thicker
+        new THREE.MeshBasicMaterial({ 
+            color: 0x00ff00, 
+            transparent: true, 
+            opacity: 0.8,
+            side: THREE.DoubleSide // FIX: Ensures visibility regardless of camera flip
+        })
+    );
+    scene.add(crosshair);
+
+    // Laser
+    const laser = new THREE.Line(
+        new THREE.BufferGeometry().setFromPoints([new THREE.Vector3(0,0,0), new THREE.Vector3(0,0,0)]),
+        new THREE.LineBasicMaterial({ 
+            color: 0xff0000, 
+            linewidth: 2, 
+            transparent: true, 
+            opacity: 0.6 
+        })
+    );
+    scene.add(laser);
+
+    // --- AUDIO ---
+    const audioCtx = new (window.AudioContext || window.webkitAudioContext)();
+    function playSound(type) {
+        if (audioCtx.state === 'suspended') audioCtx.resume();
+        const osc = audioCtx.createOscillator();
+        const gain = audioCtx.createGain();
+        osc.connect(gain);
+        gain.connect(audioCtx.destination);
+        const t = audioCtx.currentTime;
+        if (type === 'shoot') {
+            osc.frequency.setValueAtTime(600, t);
+            osc.frequency.exponentialRampToValueAtTime(100, t + 0.15);
+            gain.gain.setValueAtTime(0.1, t);
+            gain.gain.linearRampToValueAtTime(0, t + 0.15);
+            osc.start(t); osc.stop(t + 0.15);
+        } else if (type === 'hit') {
+            osc.type = 'square';
+            osc.frequency.setValueAtTime(150, t);
+            osc.frequency.exponentialRampToValueAtTime(50, t + 0.1);
+            gain.gain.setValueAtTime(0.1, t);
+            gain.gain.linearRampToValueAtTime(0, t + 0.1);
+            osc.start(t); osc.stop(t + 0.1);
+        }
+    }
+
+    // --- ENEMY LOGIC ---
+    function createEnemy() {
+        const enemy = new THREE.Mesh(
+            new THREE.CircleGeometry(0.04, 32),
+            new THREE.MeshBasicMaterial({ 
+                color: 0xff00ff, 
+                side: THREE.DoubleSide // FIX: Ensures visibility
+            })
+        );
+        
+        // Add a white core so it's easier to see against dark backgrounds
+        const core = new THREE.Mesh(
+            new THREE.CircleGeometry(0.02, 16),
+            new THREE.MeshBasicMaterial({ color: 0xffffff, side: THREE.DoubleSide })
+        );
+        core.position.z = 0.001; // Slightly in front
+        enemy.add(core);
+
+        const side = Math.floor(Math.random() * 4);
+        let startX, startY;
+        if(side === 0) { startX = Math.random(); startY = -0.1; }
+        else if(side === 1) { startX = Math.random(); startY = 1.1; }
+        else if(side === 2) { startX = -0.1; startY = Math.random(); }
+        else { startX = 1.1; startY = Math.random(); }
+
+        enemy.position.set(startX, startY, 0);
+        
+        const angle = Math.atan2(0.5 - startY, 0.5 - startX);
+        enemy.userData = {
+            vx: Math.cos(angle) * CONFIG.DISC_SPEED,
+            vy: Math.sin(angle) * CONFIG.DISC_SPEED,
+            active: true
+        };
+        
+        scene.add(enemy);
+        state.enemies.push(enemy);
+    }
+
+    function showFloatingText(x, y, text, color) {
+        const el = document.createElement('div');
+        el.innerText = text;
+        el.style.position = 'absolute';
+        el.style.left = (x * 100) + '%';
+        el.style.top = (y * 100) + '%'; // Removed 1-y logic, direct mapping matches camera
+        el.style.color = color;
+        el.style.fontWeight = 'bold';
+        el.style.fontSize = '24px';
+        el.style.textShadow = '0 0 4px black';
+        el.style.transition = 'transform 0.8s, opacity 0.8s';
+        el.style.pointerEvents = 'none';
+        document.getElementById('ui-layer').appendChild(el);
+        setTimeout(() => { el.style.transform = 'translateY(-50px)'; el.style.opacity = '0'; }, 50);
+        setTimeout(() => el.remove(), 1000);
+    }
+
+    // --- AI & LOOP ---
+    const videoElement = document.getElementById('input-video');
+    const hands = new Hands({locateFile: (file) => `https://unpkg.com/@mediapipe/hands@0.4.1646424915/${file}`});
+    hands.setOptions({ maxNumHands: 1, modelComplexity: 1, minDetectionConfidence: 0.5, minTrackingConfidence: 0.5 });
+
+    hands.onResults((results) => {
+        if (!state.isLoaded) {
+            state.isLoaded = true;
+            document.getElementById('loader').style.display = 'none';
+            for(let i=0; i<CONFIG.MAX_ENEMIES; i++) createEnemy();
+        }
+        state.handData = (results.multiHandLandmarks && results.multiHandLandmarks.length > 0) ? results.multiHandLandmarks[0] : null;
+    });
+
+    const cameraUtils = new Camera(videoElement, {
+        onFrame: async () => {
+            state.frameCount++;
+            if (state.frameCount % CONFIG.DETECTION_SKIP === 0) await hands.send({image: videoElement});
+        },
+        width: 1280, height: 720
+    });
+    cameraUtils.start();
+
+    function gameLoop() {
+        requestAnimationFrame(gameLoop);
+        
+        if (canvas.width !== window.innerWidth || canvas.height !== window.innerHeight) {
+            renderer.setSize(window.innerWidth, window.innerHeight);
+            camera.updateProjectionMatrix();
+        }
+
+        let aimPos = null;
+
+        if (state.handData) {
+            // Mirror X (1 - x) to match mirrored video
+            const indexTip = { x: 1 - state.handData[8].x, y: state.handData[8].y };
+            const wrist = { x: 1 - state.handData[0].x, y: state.handData[0].y };
+            
+            let closestDist = CONFIG.MAGNET_RADIUS;
+            let target = null;
+
+            state.enemies.forEach(e => {
+                const dx = indexTip.x - e.position.x;
+                const dy = indexTip.y - e.position.y;
+                const d = Math.sqrt(dx*dx + dy*dy);
+                if (d < closestDist) { closestDist = d; target = e; }
+            });
+
+            aimPos = target ? target.position : indexTip;
+            
+            crosshair.visible = true;
+            crosshair.position.set(aimPos.x, aimPos.y, 0);
+            crosshair.material.color.setHex(target ? 0xff0000 : 0x00ff00);
+            
+            laser.visible = true;
+            laser.geometry.setFromPoints([
+                new THREE.Vector3(wrist.x, wrist.y, 0), 
+                new THREE.Vector3(aimPos.x, aimPos.y, 0)
+            ]);
+
+            const thumbTip = state.handData[4];
+            const indexBase = state.handData[5];
+            const trigDist = Math.sqrt(Math.pow(thumbTip.x - indexBase.x, 2) + Math.pow(thumbTip.y - indexBase.y, 2));
+
+            if (trigDist < CONFIG.TRIGGER_DIST && (state.frameCount - state.lastShotTime > 15)) {
+                state.lastShotTime = state.frameCount;
+                playSound('shoot');
+
+                if (target) {
+                    target.userData.active = false;
+                    scene.remove(target);
+                    state.enemies = state.enemies.filter(e => e !== target);
+                    playSound('hit');
+                    showFloatingText(aimPos.x, aimPos.y, "HIT!", "#0f0");
+                    state.score += 100;
+                    document.getElementById('score-board').innerText = "SCORE: " + state.score.toString().padStart(4, '0');
+                    createEnemy();
+                } else {
+                    showFloatingText(aimPos.x, aimPos.y, "MISS", "#fff");
+                }
+            }
+        } else {
+            crosshair.visible = false;
+            laser.visible = false;
+        }
+
+        state.enemies.forEach(e => {
+            e.position.x += e.userData.vx;
+            e.position.y += e.userData.vy;
+            if (e.position.x < -0.2 || e.position.x > 1.2 || e.position.y < -0.2 || e.position.y > 1.2) {
+                e.userData.active = false;
+                scene.remove(e);
+            }
+        });
+        state.enemies = state.enemies.filter(e => e.userData.active);
+        while (state.isLoaded && state.enemies.length < CONFIG.MAX_ENEMIES) createEnemy();
+
+        renderer.render(scene, camera);
+    }
+    gameLoop();
+</script>
+</body>
+</html>
